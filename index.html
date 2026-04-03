@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>AirSense — IoT Air Quality Monitor</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Syne:wght@400;600;800&display=swap" rel="stylesheet"/>
+
+<!-- ══════════════════════════════════════════════════════
+     REPLACE THESE WITH YOUR FIREBASE PROJECT CONFIG
+     Firebase Console → Project Settings → Your Apps → SDK setup
+     ═══════════════════════════════════════════════════ -->
+<script type="module">
+  import { initializeApp }                          from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getDatabase, ref, onValue, query, limitToLast }
+                                                    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+  import { getAuth, signInWithEmailAndPassword }    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
+  // ══════════════════════════════════════════════════════
+  //  REPLACE WITH YOUR FIREBASE CONFIG
+  //  Firebase Console → Project Settings → Your Apps → Config
+  // ══════════════════════════════════════════════════════
+  const firebaseConfig = {
+    apiKey:            "AIzaSyCGp6rjwlFHhEFl-oNQ5wVFa92pIobw5RY",
+    authDomain:        "airquality-ee8c9.firebaseapp.com",
+    databaseURL:       "https://airquality-ee8c9-default-rtdb.firebaseio.com",
+    projectId:         "airquality-ee8c9",
+    storageBucket:     "airquality-ee8c9.firebasestorage.app",
+    messagingSenderId: "407262996882",
+    appId:             "1:407262996882:web:869548ec3af49e2e69f94b"
+  };
+  // ══════════════════════════════════════════════════════
+  //  REPLACE WITH YOUR FIREBASE AUTH CREDENTIALS
+  //  Same email+password you created in Firebase Auth
+  //  (and the same ones in your .ino file)
+  // ══════════════════════════════════════════════════════
+  const AUTH_EMAIL    = "ganeshkumbhar638@gmail.com";
+  const AUTH_PASSWORD = "ganesh123";
+
+  const app  = initializeApp(firebaseConfig);
+  const db   = getDatabase(app);
+  const auth = getAuth(app);
+
+  // ── Sign in before reading (required by security rules) ──
+  function showStatus(msg, color) {
+    const el = document.getElementById("last-update");
+    if (el) { el.textContent = msg; el.style.color = color || ""; }
+  }
+
+  showStatus("Signing in…", "#ffb830");
+
+  signInWithEmailAndPassword(auth, AUTH_EMAIL, AUTH_PASSWORD)
+    .then(() => {
+      showStatus("Connected", "#00e5a0");
+      startListeners();
+    })
+    .catch((err) => {
+      showStatus("Auth failed: " + err.code, "#ff3b5c");
+      console.error("Firebase auth error:", err);
+    });
+
+  function startListeners() {
+
+  // ── Live sensor readings ──────────────────────────────
+  onValue(ref(db, "/sensors"), (snap) => {
+    const d = snap.val();
+    if (!d) return;
+
+    const aqi    = d.aqi_score   ?? 0;
+    const status = d.aqi_status  ?? "Unknown";
+    const temp   = d.temperature ?? 0;
+    const hum    = d.humidity    ?? 0;
+    const alert  = d.alert       ?? false;
+    const raw    = d.mq135_raw   ?? 0;
+
+    // AQI Gauge
+    document.getElementById("aqi-value").textContent    = aqi;
+    document.getElementById("aqi-status").textContent   = status;
+    document.getElementById("aqi-raw").textContent      = `Raw: ${raw}`;
+    document.getElementById("temp-value").textContent   = temp.toFixed(1);
+    document.getElementById("hum-value").textContent    = hum.toFixed(1);
+    document.getElementById("last-update").textContent  = new Date().toLocaleTimeString();
+
+    // Status colour
+    const statusColors = { "Good": "#00e5a0", "Moderate": "#ffb830", "Dangerous": "#ff3b5c" };
+    const col = statusColors[status] || "#888";
+    document.getElementById("aqi-status").style.color = col;
+    document.getElementById("status-bar").style.background = col;
+
+    // Gauge arc
+    const pct = Math.min(aqi / 500, 1);
+    const deg = pct * 180;
+    document.getElementById("gauge-needle").style.transform = `rotate(${-90 + deg}deg)`;
+    document.getElementById("gauge-fill").style.background =
+      `conic-gradient(${col} 0deg ${deg}deg, #1a1a2e ${deg}deg 180deg)`;
+
+    // Alert banner
+    const banner = document.getElementById("alert-banner");
+    if (alert) {
+      banner.classList.add("visible");
+      banner.textContent = "⚠ ALERT — Air Quality Dangerous! Buzzer Active.";
+    } else {
+      banner.classList.remove("visible");
+    }
+
+    // AQI bar fill
+    document.getElementById("aqi-bar").style.width = `${pct * 100}%`;
+    document.getElementById("aqi-bar").style.background = col;
+  });
+
+  // ── History chart (last 20 readings) ─────────────────
+  const histRef = query(ref(db, "/history"), limitToLast(20));
+  onValue(histRef, (snap) => {
+    const data = snap.val();
+    if (!data) return;
+
+    const entries = Object.values(data).sort((a,b) => a.timestamp - b.timestamp);
+    const labels  = entries.map(e => {
+      const d = new Date(e.timestamp);
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    });
+    const aqiVals  = entries.map(e => e.aqi_score);
+    const tempVals = entries.map(e => e.temperature);
+    const humVals  = entries.map(e => e.humidity);
+
+    drawChart("chart-aqi",  labels, aqiVals,  "#00e5a0", 500);
+    drawChart("chart-temp", labels, tempVals, "#ffb830", 60);
+    drawChart("chart-hum",  labels, humVals,  "#38b6ff", 100);
+  });
+
+  // ── Lightweight SVG sparkline ─────────────────────────
+  function drawChart(id, labels, values, color, maxVal) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const W = el.clientWidth || 320, H = 80;
+    const n = values.length;
+    if (n < 2) return;
+
+    const pts = values.map((v, i) => {
+      const x = (i / (n - 1)) * W;
+      const y = H - (Math.min(v, maxVal) / maxVal) * (H - 10) - 4;
+      return `${x},${y}`;
+    }).join(" ");
+
+    const fillPts = `0,${H} ` + pts + ` ${W},${H}`;
+
+    el.innerHTML = `
+      <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" style="width:100%;height:100%">
+        <defs>
+          <linearGradient id="g${id}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${color}" stop-opacity="0.3"/>
+            <stop offset="100%" stop-color="${color}" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <polygon points="${fillPts}" fill="url(#g${id})"/>
+        <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+        ${values.map((v,i)=>{
+          const x=(i/(n-1))*W, y=H-(Math.min(v,maxVal)/maxVal)*(H-10)-4;
+          return `<circle cx="${x}" cy="${y}" r="3" fill="${color}"/>`;
+        }).join("")}
+      </svg>`;
+
+    // Last value label
+    const labelEl = document.getElementById(id + "-last");
+    if (labelEl) labelEl.textContent = values[values.length-1]?.toFixed(1) ?? "--";
+  }
+
+  } // end startListeners()
+</script>
+
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:       #0a0a14;
+  --surface:  #11112a;
+  --surface2: #181835;
+  --border:   #ffffff12;
+  --text:     #e8e8f0;
+  --muted:    #5a5a80;
+  --green:    #00e5a0;
+  --orange:   #ffb830;
+  --blue:     #38b6ff;
+  --red:      #ff3b5c;
+  --font-ui:  'Syne', sans-serif;
+  --font-mono:'Space Mono', monospace;
+}
+
+html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-ui); }
+
+/* Noise texture */
+body::before {
+  content: "";
+  position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+  background-size: 200px;
+  opacity: 0.4;
+}
+
+/* Grid lines */
+body::after {
+  content: "";
+  position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.015) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.015) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.wrapper { position: relative; z-index: 1; max-width: 1100px; margin: 0 auto; padding: 2rem 1.5rem 4rem; }
+
+/* ── Header ──────────────────────────────────────────── */
+header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2.5rem; flex-wrap: wrap; gap: 1rem; }
+
+.logo { display: flex; align-items: center; gap: 0.75rem; }
+.logo-icon {
+  width: 44px; height: 44px; border-radius: 12px;
+  background: linear-gradient(135deg, var(--green), var(--blue));
+  display: grid; place-items: center; font-size: 1.3rem;
+}
+.logo-text { font-size: 1.6rem; font-weight: 800; letter-spacing: -0.03em; }
+.logo-text span { color: var(--green); }
+
+.header-meta { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); text-align: right; line-height: 1.6; }
+.dot-live { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--green); margin-right: 4px; animation: pulse 1.5s infinite; }
+
+@keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.5;transform:scale(1.4)} }
+
+/* ── Alert Banner ────────────────────────────────────── */
+#alert-banner {
+  display: none; background: var(--red); color: #fff;
+  font-family: var(--font-mono); font-size: 0.82rem; font-weight: 700;
+  letter-spacing: 0.06em; text-align: center; padding: 0.7rem 1rem;
+  border-radius: 10px; margin-bottom: 2rem;
+  animation: flash 1s infinite;
+}
+#alert-banner.visible { display: block; }
+@keyframes flash { 0%,100%{opacity:1} 50%{opacity:0.7} }
+
+/* ── Grid ────────────────────────────────────────────── */
+.grid-main { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1.25rem; margin-bottom: 1.25rem; }
+.grid-charts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1.25rem; }
+
+@media(max-width: 768px) {
+  .grid-main, .grid-charts { grid-template-columns: 1fr; }
+  .card-aqi { grid-column: span 1; }
+}
+
+/* ── Card Base ───────────────────────────────────────── */
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; padding: 1.5rem; position: relative; overflow: hidden;
+}
+.card::before {
+  content: ""; position: absolute; inset: 0; border-radius: 16px;
+  background: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, transparent 60%);
+  pointer-events: none;
+}
+.card-label {
+  font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.12em;
+  color: var(--muted); text-transform: uppercase; margin-bottom: 0.6rem;
+}
+
+/* ── AQI Gauge Card ──────────────────────────────────── */
+.card-aqi { grid-column: span 1; }
+
+.gauge-wrap { position: relative; width: 160px; height: 90px; margin: 0.5rem auto 0.25rem; }
+#gauge-fill {
+  width: 160px; height: 80px;
+  border-radius: 80px 80px 0 0;
+  background: conic-gradient(var(--green) 0deg 0deg, #1a1a2e 0deg 180deg);
+  clip-path: inset(0 0 50% 0 round 80px 80px 0 0);
+  transition: background 1s;
+}
+#gauge-needle {
+  position: absolute; bottom: 0; left: 50%; transform-origin: bottom center;
+  transform: rotate(-90deg);
+  width: 3px; height: 68px; margin-left: -1.5px;
+  background: linear-gradient(to top, #fff, transparent);
+  border-radius: 3px; transition: transform 1s ease;
+}
+.gauge-center {
+  position: absolute; bottom: -8px; left: 50%; transform: translateX(-50%);
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--text); border: 3px solid var(--bg);
+}
+.aqi-number { text-align: center; font-size: 2.8rem; font-weight: 800; line-height: 1; margin-top: 0.5rem; }
+.aqi-status-txt { text-align: center; font-family: var(--font-mono); font-size: 0.75rem; letter-spacing: 0.1em; margin-top: 0.2rem; }
+.aqi-raw { text-align: center; font-family: var(--font-mono); font-size: 0.65rem; color: var(--muted); margin-top: 0.2rem; }
+.aqi-bar-wrap { margin-top: 1rem; height: 4px; background: var(--border); border-radius: 4px; overflow: hidden; }
+#aqi-bar { height: 100%; width: 0%; background: var(--green); border-radius: 4px; transition: width 1s, background 1s; }
+
+/* ── Metric Cards ────────────────────────────────────── */
+.metric-big { font-size: 3.2rem; font-weight: 800; line-height: 1; margin: 0.5rem 0 0.2rem; }
+.metric-unit { font-family: var(--font-mono); font-size: 0.75rem; color: var(--muted); }
+.metric-icon { font-size: 1.8rem; margin-bottom: 0.5rem; }
+
+.temp-card .metric-big { color: var(--orange); }
+.hum-card  .metric-big { color: var(--blue); }
+
+/* ── Status Bar ──────────────────────────────────────── */
+#status-bar {
+  height: 3px; border-radius: 3px; margin-top: 1rem;
+  background: var(--green); transition: background 1s;
+}
+
+/* ── Chart Cards ─────────────────────────────────────── */
+.chart-title { font-size: 0.9rem; font-weight: 600; margin-bottom: 0.5rem; display: flex; justify-content: space-between; align-items: center; }
+.chart-last { font-family: var(--font-mono); font-size: 1.1rem; font-weight: 700; }
+.chart-box { height: 80px; overflow: hidden; }
+
+/* ── Device Info ─────────────────────────────────────── */
+.info-row { display: flex; justify-content: space-between; padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 0.82rem; }
+.info-row:last-child { border-bottom: none; }
+.info-key { color: var(--muted); font-family: var(--font-mono); font-size: 0.7rem; }
+.info-val { font-weight: 600; }
+
+/* ── AQI Legend ──────────────────────────────────────── */
+.legend-row { display: flex; align-items: center; gap: 0.6rem; padding: 0.35rem 0; font-size: 0.8rem; }
+.legend-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+
+/* ── Footer ──────────────────────────────────────────── */
+footer { text-align: center; font-family: var(--font-mono); font-size: 0.65rem; color: var(--muted); margin-top: 3rem; }
+</style>
+</head>
+<body>
+<div class="wrapper">
+
+  <!-- Header -->
+  <header>
+    <div class="logo">
+      <div class="logo-icon">🌫️</div>
+      <div>
+        <div class="logo-text">Air<span>Sense</span></div>
+        <div style="font-size:0.7rem;color:var(--muted);font-family:var(--font-mono)">IoT Air Quality Monitor</div>
+      </div>
+    </div>
+    <div class="header-meta">
+      <div><span class="dot-live"></span>LIVE — Firebase Realtime DB</div>
+      <div>Last update: <span id="last-update">--:--:--</span></div>
+      <div>ESP32 + MQ135 + DHT11</div>
+    </div>
+  </header>
+
+  <!-- Alert Banner -->
+  <div id="alert-banner"></div>
+
+  <!-- Main Grid -->
+  <div class="grid-main">
+
+    <!-- AQI Gauge -->
+    <div class="card card-aqi">
+      <div class="card-label">Air Quality Index</div>
+      <div class="gauge-wrap">
+        <div id="gauge-fill"></div>
+        <div id="gauge-needle"></div>
+        <div class="gauge-center"></div>
+      </div>
+      <div class="aqi-number" id="aqi-value">--</div>
+      <div class="aqi-status-txt" id="aqi-status">Connecting…</div>
+      <div class="aqi-raw" id="aqi-raw">Raw: --</div>
+      <div class="aqi-bar-wrap"><div id="aqi-bar"></div></div>
+      <div id="status-bar"></div>
+    </div>
+
+    <!-- Temperature -->
+    <div class="card temp-card">
+      <div class="metric-icon">🌡️</div>
+      <div class="card-label">Temperature</div>
+      <div class="metric-big" id="temp-value">--</div>
+      <div class="metric-unit">DEGREES CELSIUS (°C)</div>
+      <div style="margin-top:1rem;font-size:0.75rem;color:var(--muted)">DHT11 Sensor · GPIO4</div>
+    </div>
+
+    <!-- Humidity -->
+    <div class="card hum-card">
+      <div class="metric-icon">💧</div>
+      <div class="card-label">Humidity</div>
+      <div class="metric-big" id="hum-value">--</div>
+      <div class="metric-unit">RELATIVE HUMIDITY (%)</div>
+      <div style="margin-top:1rem;font-size:0.75rem;color:var(--muted)">DHT11 Sensor · GPIO4</div>
+    </div>
+
+  </div>
+
+  <!-- Chart Grid -->
+  <div class="grid-charts">
+
+    <!-- AQI Chart -->
+    <div class="card">
+      <div class="chart-title">
+        <span style="color:var(--green)">AQI Trend</span>
+        <span class="chart-last" style="color:var(--green)" id="chart-aqi-last">--</span>
+      </div>
+      <div class="chart-box" id="chart-aqi"></div>
+    </div>
+
+    <!-- Temp Chart -->
+    <div class="card">
+      <div class="chart-title">
+        <span style="color:var(--orange)">Temperature °C</span>
+        <span class="chart-last" style="color:var(--orange)" id="chart-temp-last">--</span>
+      </div>
+      <div class="chart-box" id="chart-temp"></div>
+    </div>
+
+    <!-- Humidity Chart -->
+    <div class="card">
+      <div class="chart-title">
+        <span style="color:var(--blue)">Humidity %</span>
+        <span class="chart-last" style="color:var(--blue)" id="chart-hum-last">--</span>
+      </div>
+      <div class="chart-box" id="chart-hum"></div>
+    </div>
+
+  </div>
+
+  <!-- Bottom Info Row -->
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.25rem;margin-top:1.25rem;">
+
+    <!-- AQI Legend -->
+    <div class="card">
+      <div class="card-label" style="margin-bottom:0.75rem">AQI Scale Reference</div>
+      <div class="legend-row"><div class="legend-dot" style="background:#00e5a0"></div><div><strong>0–149</strong> — Good (Safe)</div></div>
+      <div class="legend-row"><div class="legend-dot" style="background:#ffb830"></div><div><strong>150–299</strong> — Moderate (Caution)</div></div>
+      <div class="legend-row"><div class="legend-dot" style="background:#ff3b5c"></div><div><strong>300–500</strong> — Dangerous (Alert!)</div></div>
+      <div style="margin-top:0.75rem;font-size:0.72rem;color:var(--muted);font-family:var(--font-mono)">
+        MQ135 detects: CO₂, NH₃, Smoke, Benzene, Alcohol
+      </div>
+    </div>
+
+    <!-- Device Info -->
+    <div class="card">
+      <div class="card-label" style="margin-bottom:0.75rem">Hardware Info</div>
+      <div class="info-row"><span class="info-key">CONTROLLER</span><span class="info-val">ESP32 (240MHz Dual Core)</span></div>
+      <div class="info-row"><span class="info-key">GAS SENSOR</span><span class="info-val">MQ135 → GPIO34</span></div>
+      <div class="info-row"><span class="info-key">TEMP/HUM</span><span class="info-val">DHT11 → GPIO4</span></div>
+      <div class="info-row"><span class="info-key">ALERT</span><span class="info-val">Active Buzzer → GPIO2</span></div>
+      <div class="info-row"><span class="info-key">CLOUD</span><span class="info-val">Firebase RTDB</span></div>
+      <div class="info-row"><span class="info-key">INTERVAL</span><span class="info-val">Every 5 seconds</span></div>
+    </div>
+
+  </div>
+
+  <footer>
+    AirSense IoT Monitor · ESP32 + Firebase · Built with ♥ &nbsp;|&nbsp; Data updates every 5s
+  </footer>
+</div>
+</body>
+</html>
